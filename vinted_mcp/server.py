@@ -9,7 +9,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .scraper import BASE_URL, VintedClient
+from .scraper import BASE_URL, IMPERSONATE, VintedClient
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -26,7 +26,10 @@ _client: VintedClient | None = None
 def client() -> VintedClient:
     global _client
     if _client is None:
-        _client = VintedClient(os.environ.get("VINTED_BASE_URL", BASE_URL))
+        _client = VintedClient(
+            os.environ.get("VINTED_BASE_URL", BASE_URL),
+            impersonate=os.environ.get("VINTED_IMPERSONATE", IMPERSONATE),
+        )
     return _client
 
 
