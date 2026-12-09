@@ -25,7 +25,44 @@ from typing import Any
 
 import httpx
 
+try:  # Browser-like TLS fingerprint: Vinted's anti-bot layer rejects plain Python clients.
+    from curl_cffi import requests as _curl_requests
+except ImportError:  # pragma: no cover - optional at runtime, a dependency in pyproject
+    _curl_requests = None
+
 log = logging.getLogger("vinted_mcp")
+
+# Which browser curl_cffi pretends to be; VINTED_IMPERSONATE overrides it.
+IMPERSONATE = "chrome"
+
+# Text that only shows up on an anti-bot / challenge page, never on a real Vinted page.
+_BLOCK_MARKERS = (
+    "datadome",
+    "captcha-delivery.com",
+    "cf-chl",
+    "challenges.cloudflare.com",
+    "Just a moment...",
+    "Access denied",
+)
+
+BLOCKED_MESSAGE = (
+    "Vinted blocked the request (anti-bot page instead of results). "
+    "This is usually temporary: try again in a few minutes."
+)
+
+
+class VintedBlocked(RuntimeError):
+    """Vinted answered with an anti-bot / challenge page instead of the real page."""
+
+
+def _looks_blocked(status_code: int, text: str) -> bool:
+    """A real Vinted page streams its data as React chunks; a challenge page does not."""
+    if status_code in (403, 503):
+        return True
+    if "self.__next_f.push" in text:
+        return False
+    head = text[:20000].lower()
+    return any(m.lower() in head for m in _BLOCK_MARKERS) or status_code == 200
 
 # Portugal by default. Each country has its own domain (vinted.fr, vinted.es…); VINTED_BASE_URL overrides it.
 BASE_URL = "https://www.vinted.pt"
@@ -199,11 +236,61 @@ def parse_member_id(ref: str | int) -> int:
 
 
 class VintedClient:
-    """Keeps one httpx session so Vinted's anonymous cookies are reused across calls."""
+    """Keeps one session so Vinted's anonymous cookies are reused across calls.
 
-    def __init__(self, base: str = BASE_URL) -> None:
+    Uses curl_cffi (impersonating Chrome) when it is installed, because Vinted's
+    anti-bot layer started answering plain httpx requests with a challenge page in
+    December 2026; falls back to httpx otherwise. The first request visits the home
+    page to collect the anonymous session cookies, and a blocked request is retried
+    once with a fresh session before giving up with a clear message.
+    """
+
+    def __init__(self, base: str = BASE_URL, impersonate: str = IMPERSONATE) -> None:
         self.base = base.rstrip("/")
-        self._client = httpx.Client(headers=HEADERS, timeout=20.0, follow_redirects=True)
+        self.impersonate = impersonate
+        self._warmed = False
+        self._client = self._new_session()
+
+    def _new_session(self) -> Any:
+        if _curl_requests is not None:
+            return _curl_requests.Session(impersonate=self.impersonate, timeout=20.0)
+        return httpx.Client(headers=HEADERS, timeout=20.0, follow_redirects=True)
+
+    def _raw_get(self, url: str, params: dict[str, Any] | None = None) -> Any:
+        if _curl_requests is not None:
+            # curl_cffi sends Chrome's own headers; only the language is ours.
+            return self._client.get(
+                url, params=params, headers={"Accept-Language": HEADERS["Accept-Language"]},
+                allow_redirects=True,
+            )
+        return self._client.get(url, params=params)
+
+    def _warm_up(self) -> None:
+        if self._warmed:
+            return
+        try:
+            self._raw_get(self.base + "/")
+        except Exception as e:  # the real request below reports any real failure
+            log.warning("warm-up request failed: %s", e)
+        self._warmed = True
+
+    def _get(self, url: str, params: dict[str, Any] | None = None) -> Any:
+        """GET a Vinted page; on an anti-bot page, retry once with a fresh session."""
+        for attempt in (1, 2):
+            self._warm_up()
+            r = self._raw_get(url, params)
+            if r.status_code in (404, 429):
+                return r
+            if not _looks_blocked(r.status_code, r.text):
+                return r
+            log.warning("Vinted served an anti-bot page (HTTP %s), attempt %d", r.status_code, attempt)
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = self._new_session()
+            self._warmed = False
+        raise VintedBlocked(BLOCKED_MESSAGE)
 
     def search(
         self,
@@ -226,7 +313,7 @@ class VintedClient:
         if price_max is not None:
             params["price_to"] = price_max
 
-        r = self._client.get(self.base + "/catalog", params=params)
+        r = self._get(self.base + "/catalog", params=params)
         if r.status_code == 429:
             raise RuntimeError("Vinted is rate limiting requests right now; try again in a few minutes")
         r.raise_for_status()
@@ -258,8 +345,8 @@ class VintedClient:
         pagination = block.get("pagination") or {}
         return SearchResult(total=pagination.get("total_entries"), page=params["page"], items=items)
 
-    def _page(self, path: str, not_found: str) -> httpx.Response:
-        r = self._client.get(self.base + path)
+    def _page(self, path: str, not_found: str) -> Any:
+        r = self._get(self.base + path)
         if r.status_code == 404:
             raise RuntimeError(not_found)
         if r.status_code == 429:
